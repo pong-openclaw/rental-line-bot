@@ -27,7 +27,7 @@ async function getToken() {
 // หนึ่ง request อ่านแต่ละช่วงครั้งเดียว (Google จำกัดจำนวนการอ่านต่อนาที)
 const requestStore = new AsyncLocalStorage();
 function withReadCache(fn) {
-  return requestStore.run({ reads: new Map(), wrote: false }, fn);
+  return requestStore.run({ reads: new Map(), attempted: 0, wrote: false }, fn);
 }
 
 const RETRY_DELAYS_MS = [1000, 3000];
@@ -75,40 +75,52 @@ async function getValues(range, spreadsheetId = SPREADSHEET_ID) {
   return store.reads.get(key);
 }
 
-// หลังเขียนต้องอ่านใหม่
-function markWrite(ok) {
+function writeError(status) {
+  // มีการเขียนหลายรายการใน request เดียว บางรายการอาจเข้าแล้ว
+  if (requestStore.getStore()?.attempted > 1) {
+    return new Error('บันทึกอาจไม่ครบทุกรายการ กรุณาเช็คประวัติก่อนกดซ้ำ');
+  }
+  // 4xx = Google ปฏิเสธ ไม่ได้เขียนแน่นอน / อย่างอื่นไม่รู้ว่าเข้าหรือไม่
+  return new Error(status >= 400 && status < 500
+    ? 'บันทึกไม่สำเร็จ กรุณาลองใหม่ใน 1 นาที'
+    : 'ไม่แน่ใจว่าบันทึกสำเร็จหรือไม่ กรุณาเช็คประวัติก่อนกดซ้ำ');
+}
+
+// เขียนไม่สำเร็จต้อง error ห้ามปล่อยให้บอทตอบว่าบันทึกแล้ว (ไม่ retry กันรายการซ้ำ)
+async function sendWrite(method, url, values) {
   const store = requestStore.getStore();
-  if (!store) return;
-  store.reads.clear();
-  if (ok) store.wrote = true;
+  if (store) store.attempted++;
+  let res, data;
+  try {
+    const token = await getToken();
+    res = await fetch(url, {
+      method,
+      headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ values: [values], majorDimension: 'ROWS' })
+    });
+    data = await res.json();
+  } catch (e) {
+    console.error('Sheets write exception:', e.message);
+  }
+  if (store) store.reads.clear(); // หลังเขียนต้องอ่านใหม่
+  if (res?.ok && data) {
+    if (store) store.wrote = true;
+    return data;
+  }
+  console.error(`Sheets write failed (${res?.status || 'network'}): ${url}`, data?.error?.message || '');
+  throw writeError(res?.status);
 }
 
 async function updateRange(range, values, spreadsheetId = SPREADSHEET_ID) {
-  const token = await getToken();
-  const res = await fetch(
+  return sendWrite('PUT',
     `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(range)}?valueInputOption=USER_ENTERED`,
-    {
-      method: 'PUT',
-      headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ values: [values], majorDimension: 'ROWS' })
-    }
-  );
-  markWrite(res.ok);
-  return res.json();
+    values);
 }
 
 async function appendToSheet(range, values, spreadsheetId = SPREADSHEET_ID) {
-  const token = await getToken();
-  const res = await fetch(
+  return sendWrite('POST',
     `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(range)}:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`,
-    {
-      method: 'POST',
-      headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ values: [values], majorDimension: 'ROWS' })
-    }
-  );
-  markWrite(res.ok);
-  return res.json();
+    values);
 }
 
 // ── ห้องเช่า ──────────────────────────────────────────────────────────────────
