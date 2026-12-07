@@ -197,6 +197,31 @@ function thaiDate(iso) {
 }
 function fmt(n) { return Number(n).toLocaleString('th-TH', { minimumFractionDigits: 2, maximumFractionDigits: 2 }); }
 
+// สถานะค่าเช่ารอบเดือนนี้: 🕒 ยังไม่ถึงกำหนด (รวมวันครบกำหนด) / ❌ ต้องตาม / ✅ รับแล้ว
+async function rentCycleStatus(byRoom, indent = '  ') {
+  const thaiNow = new Date(Date.now() + 7 * 3600 * 1000);
+  const month = thaiNow.toISOString().slice(0, 7);
+  const day = thaiNow.getUTCDate();
+  const monthName = TH_MONTHS[Number(month.slice(5)) - 1];
+  const baht = n => `฿${n.toLocaleString('th-TH')}`;
+  const rooms = Object.entries(ROOMS).sort((a, b) => a[1].dueDay - b[1].dueDay || a[0].localeCompare(b[0], 'th'));
+
+  const lines = await Promise.all(rooms.map(async ([room, { rent, dueDay }]) => {
+    const ledger = await getRentHistory(room, rent, 120);
+    const out = ledger
+      .filter(e => e.month < month && e.owed > 0)
+      .map(e => `❌ ${room} ${baht(e.owed)} ค้างเดือน ${TH_MONTHS[Number(e.month.slice(5)) - 1]}`);
+    const current = ledger.find(e => e.month === month);
+    const owed = current ? current.owed : Math.max(0, rent - (byRoom[room] || 0));
+    if (owed <= 0)          out.push(`✅ ${room} ${baht(rent)} รับแล้ว`);
+    else if (day <= dueDay) out.push(`🕒 ${room} ${baht(owed)} ครบกำหนด ${dueDay} ${monthName}`);
+    else                    out.push(`❌ ${room} ${baht(owed)} เลยกำหนด (${dueDay} ${monthName})`);
+    return out;
+  }));
+
+  return { title: `🏠 ค่าเช่า รอบ ${monthName}`, lines: lines.flat().map(l => indent + l) };
+}
+
 // สรุปสถานะส่งธนาคาร (ส่งจริงเท่าไร / ค้างส่งเท่าไร) ใช้ร่วมกันทุกหน้าจอ
 function bankSendSummary(s, indent = '') {
   let lines;
@@ -688,18 +713,7 @@ app.post('/webhook', async (req, res) => {
         const wePaid = weBill ? await isWaterBillPaid(weBill.month) : false;
 
         // 🏠 ห้องเช่า
-        const expected = Object.fromEntries(Object.entries(ROOMS).map(([r, info]) => [r, info.rent]));
-        const rentCovered = await Promise.all(Object.entries(expected).map(([r, a]) => isRentCoveredThisMonth(r, a)));
-        const rentLines = Object.entries(expected).map(([r, a], i) =>
-          (sum.byRoom[r] || 0) >= a || rentCovered[i] ? `  ✅ ${r} ฿${a.toLocaleString('th-TH')}` : `  ❌ ${r} ยังไม่รับ`
-        ).join('\n');
-        const rentArrearsResults = await Promise.all(
-          Object.entries(expected).map(async ([room, amt]) => [room, await getRentArrears(room, amt)])
-        );
-        const rentArrearsLine = rentArrearsResults
-          .filter(([, a]) => a.monthsOwed > 1)
-          .map(([room, a]) => `  ⚠️ ${room} ค้างสะสม ${a.monthsOwed} เดือน ฿${fmt(a.totalOwed)}`)
-          .join('\n');
+        const rentStatus = await rentCycleStatus(sum.byRoom);
 
         // 🌿 สวนยาง
         const TH_M = ['ม.ค.','ก.พ.','มี.ค.','เม.ย.','พ.ค.','มิ.ย.','ก.ค.','ส.ค.','ก.ย.','ต.ค.','พ.ย.','ธ.ค.'];
@@ -750,8 +764,7 @@ app.post('/webhook', async (req, res) => {
         await reply(rt,
           `📊 ภาพรวม — ${monthName}\n`
           + `━━━━━━━━━━━━━━━━━━━━\n`
-          + `🏠 ห้องเช่า\n${rentLines}\n`
-          + (rentArrearsLine ? `${rentArrearsLine}\n` : '')
+          + `${rentStatus.title}\n${rentStatus.lines.join('\n')}\n`
           + `${weLine}\n`
           + `  💰 รวม ฿${sum.total.toLocaleString('th-TH')}\n`
           + `\n🌿 สวนยาง (${rubberRows.length} รอบล่าสุด)\n${rubLines}\n`
@@ -1326,20 +1339,8 @@ app.post('/webhook', async (req, res) => {
           getAllWaterElecBills()
         ]);
 
-        // ── 🏠 ห้องเช่า: ใช้ getRentArrears ตัวเดียวกับ "ยอดค้าง"/"ภาพรวม" ──────
-        const RENT_EXP    = Object.fromEntries(Object.entries(ROOMS).map(([r, info]) => [r, info.rent]));
-        const currentMonth = today.toISOString().slice(0, 7);
-        const rentArrearsAll = await Promise.all(
-          Object.entries(RENT_EXP).map(async ([room, amt]) => [room, await getRentArrears(room, amt)])
-        );
-        const rentOverdue = [];
-        for (const [room, arrears] of rentArrearsAll) {
-          for (const m of arrears.months) {
-            if (m.month === currentMonth && todayDay <= 5) continue; // ยังไม่ถึงกำหนด (ก่อนวันที่ 6)
-            const mn = THAI_MONTHS_F[parseInt(m.month.split('-')[1], 10)];
-            rentOverdue.push(`  ❌ ${room} ฿${m.owed.toLocaleString('th-TH')} (${mn})`);
-          }
-        }
+        // ── 🏠 ค่าเช่า: รูปแบบเดียวกับ "ภาพรวม" ──────
+        const rentStatus = await rentCycleStatus((await getMonthlySummary()).byRoom);
 
         // ── 💡 น้ำ/ไฟ ห้อง 3: ตรวจบิลที่ยังไม่รับเงิน ──────────────────────────
         const paidWeMonths = new Set(
@@ -1384,8 +1385,8 @@ app.post('/webhook', async (req, res) => {
         const msg = [
           `💰 ยอดค้างทั้งหมด — ${monthName}`,
           `━━━━━━━━━━━━━━━━━━━━`,
-          `🏠 ห้องเช่า`,
-          ...(rentOverdue.length > 0 ? rentOverdue : [`  ✅ ค่าเช่า ไม่มียอดค้าง`]),
+          rentStatus.title,
+          ...rentStatus.lines,
           ...weStatusLines,
           ``,
           `🌿 สวนยาง`,
@@ -1648,6 +1649,7 @@ app.get('/debug-all', async (req, res) => {
       bankSentRows: sentRows.filter(r=>r[0]&&r[0]!=='วันที่').map(r=>({date:r[0],month:r[1],amount:r[2]})),
       bankSummary,
       bankStatus: await getBankStatus(),
+      rentStatus: await rentCycleStatus((await getMonthlySummary()).byRoom, ''),
       waterCheck: {
         อารี: await getWaterHistory('อารี', 3),
         ไข่ดำ: await getWaterHistory('ไข่ดำ', 3),
