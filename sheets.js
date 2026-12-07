@@ -1,4 +1,5 @@
 const crypto = require('crypto');
+const { AsyncLocalStorage } = require('async_hooks');
 
 const SA = JSON.parse(process.env.GOOGLE_SERVICE_ACCOUNT_JSON);
 const SPREADSHEET_ID        = '1IWF5gZ_w0EqbMu5uAHMF4w3I6PAgxbKb_aMeRQNDXgE'; // ห้องเช่า
@@ -23,14 +24,63 @@ async function getToken() {
   return data.access_token;
 }
 
+// หนึ่ง request อ่านแต่ละช่วงครั้งเดียว (Google จำกัดจำนวนการอ่านต่อนาที)
+const requestStore = new AsyncLocalStorage();
+function withReadCache(fn) {
+  return requestStore.run({ reads: new Map(), wrote: false }, fn);
+}
+
+const RETRY_DELAYS_MS = [1000, 3000];
+
+function readError() {
+  return new Error(requestStore.getStore()?.wrote
+    ? 'อ่านข้อมูลไม่ได้ แต่มีการบันทึกไปแล้วบางส่วน กรุณาเช็คประวัติก่อนกดซ้ำ'
+    : 'อ่านข้อมูลไม่ได้ ยังไม่ได้บันทึกอะไร กรุณาลองใหม่ใน 1 นาที');
+}
+
+// อ่านไม่สำเร็จต้อง error ห้ามคืนค่าว่าง ไม่งั้นบอทจะคิดยอดจากชีตว่าง
+async function fetchValues(range, spreadsheetId) {
+  for (let attempt = 0; ; attempt++) {
+    let status = 'network';
+    try {
+      const token = await getToken();
+      const res = await fetch(
+        `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(range)}`,
+        { headers: { 'Authorization': `Bearer ${token}` } }
+      );
+      const data = await res.json();
+      if (res.ok) return data.values || [];
+      status = res.status;
+      // ชีตแท็บยังไม่ถูกสร้าง = ว่างจริง
+      if (status === 400 && /Unable to parse range/.test(data.error?.message || '')) return [];
+    } catch (e) {
+      console.error('Sheets read exception:', range, e.message);
+    }
+    console.error(`Sheets read failed (${status}): ${range}, attempt ${attempt + 1}`);
+    const retryable = status === 'network' || status === 429 || status >= 500;
+    if (!retryable || attempt >= RETRY_DELAYS_MS.length) throw readError();
+    await new Promise(r => setTimeout(r, RETRY_DELAYS_MS[attempt]));
+  }
+}
+
 async function getValues(range, spreadsheetId = SPREADSHEET_ID) {
-  const token = await getToken();
-  const res = await fetch(
-    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(range)}`,
-    { headers: { 'Authorization': `Bearer ${token}` } }
-  );
-  const data = await res.json();
-  return data.values || [];
+  const store = requestStore.getStore();
+  if (!store) return fetchValues(range, spreadsheetId);
+  const key = `${spreadsheetId}|${range}`;
+  if (!store.reads.has(key)) {
+    const pending = fetchValues(range, spreadsheetId);
+    store.reads.set(key, pending);
+    pending.catch(() => store.reads.delete(key));
+  }
+  return store.reads.get(key);
+}
+
+// หลังเขียนต้องอ่านใหม่
+function markWrite(ok) {
+  const store = requestStore.getStore();
+  if (!store) return;
+  store.reads.clear();
+  if (ok) store.wrote = true;
 }
 
 async function updateRange(range, values, spreadsheetId = SPREADSHEET_ID) {
@@ -43,6 +93,7 @@ async function updateRange(range, values, spreadsheetId = SPREADSHEET_ID) {
       body: JSON.stringify({ values: [values], majorDimension: 'ROWS' })
     }
   );
+  markWrite(res.ok);
   return res.json();
 }
 
@@ -56,6 +107,7 @@ async function appendToSheet(range, values, spreadsheetId = SPREADSHEET_ID) {
       body: JSON.stringify({ values: [values], majorDimension: 'ROWS' })
     }
   );
+  markWrite(res.ok);
   return res.json();
 }
 
@@ -531,7 +583,7 @@ async function appendAuditLog(method, path) {
 }
 
 module.exports = {
-  getToken, getValues, updateRange, appendToSheet,
+  getToken, getValues, updateRange, appendToSheet, withReadCache,
   // ห้องเช่า
   appendRent, appendWaterElec, getLastMeters, getRecentIncome, getAllIncome,
   getMonthlySummary, getLastWaterElecBill, getAllWaterElecBills, isWaterBillPaid,

@@ -12,7 +12,7 @@ const {
   getLastWaterSubMeter, appendWaterBill, appendWaterMainBill,
   appendWaterPayment, appendWaterMainPaid, getWaterStatus, getWaterHistory, getWaterOverdue,
   getLastWaterRate, getLastWaterSubUnits, getOldestUnpaidWaterMonth, appendWaterHouseBill, appendAuditLog,
-  updateRange, getValues,
+  updateRange, getValues, withReadCache,
 } = require('./sheets');
 
 const app  = express();
@@ -34,6 +34,9 @@ app.use((req, res, next) => {
   appendAuditLog(req.method, req.path).catch(e => console.error('appendAuditLog error:', e.message));
   next();
 });
+
+// แคชการอ่านชีตแยกต่อ request (อยู่หลัง auth เพื่อไม่นับการเขียน AuditLog)
+app.use((req, res, next) => withReadCache(next));
 
 // ── LINE helpers ──────────────────────────────────────────────────────────────
 function verifySig(body, sig) {
@@ -1831,6 +1834,7 @@ app.get('/sa-email', (req, res) => {
   } catch(e) { res.status(500).send('❌ ' + e.message); }
 });
 app.get('/env-check', (req, res) => res.json({
+  commit: (process.env.RENDER_GIT_COMMIT || '').slice(0, 7),
   SECRET_set: !!SECRET,
   SECRET_len: SECRET ? SECRET.length : 0,
   TOKEN_set: !!TOKEN,
