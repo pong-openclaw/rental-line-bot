@@ -98,50 +98,65 @@ function nextMonthStr(ym) {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
 }
 
-// รวมยอดค่าเช่าที่ tag เดือนแล้ว (เฉพาะข้อมูลตั้งแต่เริ่มระบบ month-tracking) ต่อเดือนของห้องนั้น
-async function _getRentPaidByMonth(room) {
+// ตัดเงินที่รับรวมเข้าบิลจากเก่าสุดไปใหม่สุด คืนยอดค้างของแต่ละบิล
+// (ไม่พึ่งชื่อเดือนที่ tag ไว้ จ่ายรวมหลายเดือนหรือจ่ายบางส่วนก็ตัดถูก)
+function allocateOldestFirst(amounts, totalPaid) {
+  let remaining = totalPaid;
+  return amounts.map(amount => {
+    const applied = Math.min(amount, Math.max(0, remaining));
+    remaining -= applied;
+    return +(amount - applied).toFixed(2);
+  });
+}
+
+// ค่าเช่า: เดือนเริ่มติดตาม + ยอดรับรวมของห้อง (เฉพาะรายการที่ tag เดือนแล้ว)
+async function _getRentTracked(room) {
   const rows = await getValues('รายรับ!A:F');
   const data = rows.filter(r => r[0] && r[0] !== 'วันที่' && r[1] === room && r[2] === 'ค่าเช่า' && r[5]);
-  const paidByMonth = {};
-  data.forEach(r => { paidByMonth[r[5]] = (paidByMonth[r[5]] || 0) + (parseFloat(r[3]) || 0); });
-  return paidByMonth;
+  return {
+    start: data.map(r => r[5]).sort()[0] || null,
+    total: data.reduce((s, r) => s + (parseFloat(r[3]) || 0), 0),
+  };
+}
+
+// บัญชีรายเดือนตั้งแต่เดือนเริ่มถึงเดือนปัจจุบัน (ยาวต่อถ้ามีเงินจ่ายล่วงหน้า)
+async function _getRentLedger(room, expectedAmount) {
+  const { start, total } = await _getRentTracked(room);
+  if (!start) return [];
+  const currentMonth = new Date().toISOString().slice(0, 7);
+  const months = [];
+  for (let m = start; m <= currentMonth || months.length * expectedAmount < total; m = nextMonthStr(m)) {
+    months.push(m);
+  }
+  const owed = allocateOldestFirst(months.map(() => expectedAmount), total);
+  return months.map((month, i) => ({ month, owed: owed[i], paid: +(expectedAmount - owed[i]).toFixed(2) }));
 }
 
 async function getOldestUnpaidRentMonth(room, expectedAmount) {
-  const paidByMonth  = await _getRentPaidByMonth(room);
-  const currentMonth = new Date().toISOString().slice(0, 7);
-  const months = Object.keys(paidByMonth).sort();
-  if (!months.length) return currentMonth;
-  let cursor = months[0];
-  while (cursor <= currentMonth) {
-    if ((paidByMonth[cursor] || 0) < expectedAmount) return cursor;
-    cursor = nextMonthStr(cursor);
-  }
-  return currentMonth;
+  const ledger = await _getRentLedger(room, expectedAmount);
+  if (!ledger.length) return new Date().toISOString().slice(0, 7);
+  const open = ledger.find(e => e.owed > 0);
+  return open ? open.month : nextMonthStr(ledger[ledger.length - 1].month);
 }
 
 async function getRentArrears(room, expectedAmount) {
-  const paidByMonth  = await _getRentPaidByMonth(room);
   const currentMonth = new Date().toISOString().slice(0, 7);
-  const months = Object.keys(paidByMonth).sort();
-  if (!months.length) return { monthsOwed: 0, totalOwed: 0, months: [] };
-  const owedMonths = [];
-  let cursor = months[0];
-  while (cursor <= currentMonth) {
-    const paid = paidByMonth[cursor] || 0;
-    if (paid < expectedAmount) owedMonths.push({ month: cursor, owed: +(expectedAmount - paid).toFixed(2) });
-    cursor = nextMonthStr(cursor);
-  }
-  const totalOwed = +owedMonths.reduce((s, m) => s + m.owed, 0).toFixed(2);
-  return { monthsOwed: owedMonths.length, totalOwed, months: owedMonths };
+  const months = (await _getRentLedger(room, expectedAmount))
+    .filter(e => e.month <= currentMonth && e.owed > 0)
+    .map(e => ({ month: e.month, owed: e.owed }));
+  const totalOwed = +months.reduce((s, m) => s + m.owed, 0).toFixed(2);
+  return { monthsOwed: months.length, totalOwed, months };
 }
 
-async function getRentHistory(room, n = 6) {
-  const paidByMonth = await _getRentPaidByMonth(room);
-  return Object.entries(paidByMonth)
-    .sort((a, b) => a[0].localeCompare(b[0]))
-    .slice(-n)
-    .map(([month, paid]) => ({ month, paid }));
+async function getRentHistory(room, expectedAmount, n = 6) {
+  return (await _getRentLedger(room, expectedAmount)).slice(-n);
+}
+
+// จ่ายล่วงหน้าครอบคลุมเดือนนี้แล้วหรือยัง
+async function isRentCoveredThisMonth(room, expectedAmount) {
+  const currentMonth = new Date().toISOString().slice(0, 7);
+  const entry = (await _getRentLedger(room, expectedAmount)).find(e => e.month === currentMonth);
+  return !!entry && entry.owed <= 0;
 }
 
 async function getMonthlySummary() {
@@ -373,16 +388,22 @@ async function appendWaterPayment(tenant, month, amount) {
   return appendToSheet('น้ำ_รับเงิน!A:E', [date, tenant, month, amount, '']);
 }
 
-async function getOldestUnpaidMainMonth() {
-  const rows = await getValues('น้ำ_บิลหลัก!A:F');
+// บิลหลักเรียงเก่า→ใหม่ พร้อมยอดค้างหลังตัดเงินที่จ่ายหมี่ทั้งหมด
+function _mainBillsWithOutstanding(rows) {
   const mains = rows
     .filter(r => r[0] && r[0] !== 'วันที่' && r[1] && !String(r[1]).includes('_paid'))
     .sort((a, b) => a[1].localeCompare(b[1]));
-  const paidMonths = new Set(
-    rows.filter(r => r[1] && String(r[1]).includes('_paid')).map(r => String(r[1]).replace('_paid', ''))
-  );
-  const oldest = mains.find(r => !paidMonths.has(r[1]));
-  return oldest ? oldest[1] : new Date().toISOString().slice(0, 7);
+  const totalPaid = rows
+    .filter(r => r[1] && String(r[1]).includes('_paid'))
+    .reduce((s, r) => s + (parseFloat(r[3]) || 0), 0);
+  const owed = allocateOldestFirst(mains.map(r => parseFloat(r[3]) || 0), totalPaid);
+  return mains.map((row, i) => ({ row, outstanding: owed[i] }));
+}
+
+async function getOldestUnpaidMainMonth() {
+  const rows = await getValues('น้ำ_บิลหลัก!A:F');
+  const open = _mainBillsWithOutstanding(rows).find(b => b.outstanding > 0);
+  return open ? open.row[1] : new Date().toISOString().slice(0, 7);
 }
 
 async function appendWaterMainPaid(amount) {
@@ -399,7 +420,6 @@ async function getWaterStatus() {
   ]);
   const bills    = billRows.filter(r => r[0] && r[0] !== 'เดือน');
   const payments = payRows.filter(r => r[0] && r[0] !== 'วันที่');
-  const mains    = mainRows.filter(r => r[0] && r[0] !== 'วันที่' && !String(r[1]).includes('_paid'));
 
   const currentMonth = new Date().toISOString().slice(0, 7);
 
@@ -414,9 +434,9 @@ async function getWaterStatus() {
   }
 
   // สถานะบิลหลัก (จ่ายหมี่แล้วไหม)
-  const lastMain   = mains.slice(-1)[0] || null;
-  const paidRows   = mainRows.filter(r => r[4] === 'จ่ายแล้ว');
-  const mainPaid   = lastMain ? paidRows.some(r => String(r[1]).startsWith(lastMain[1])) : false;
+  const mainBills = _mainBillsWithOutstanding(mainRows);
+  const lastMain  = mainBills.length ? mainBills[mainBills.length - 1].row : null;
+  const mainOwed  = +mainBills.reduce((s, b) => s + b.outstanding, 0).toFixed(2);
 
   return {
     tenants,
@@ -425,20 +445,32 @@ async function getWaterStatus() {
       totalUnits:  parseFloat(lastMain[2]) || 0,
       totalAmount: parseFloat(lastMain[3]) || 0,
       rate:        +((parseFloat(lastMain[3]) || 0) / Math.max(parseFloat(lastMain[2]) || 1, 1)).toFixed(4),
-      paid:        mainPaid,
+      owed:        mainOwed,
+      paid:        mainOwed <= 0,
       isCurrentMonth: lastMain[1] === currentMonth
     } : null
   };
 }
 
-async function getWaterHistory(tenant, n = 3) {
+// บิลของผู้เช่าเรียงเก่า→ใหม่ พร้อมยอดค้างหลังตัดเงินที่รับทั้งหมด
+async function _waterBillsWithOutstanding(tenant) {
   const [billRows, payRows] = await Promise.all([
     getValues('น้ำ_พ่วง!A:I'),
     getValues('น้ำ_รับเงิน!A:E')
   ]);
-  const bills    = billRows.filter(r => r[0] && r[0] !== 'เดือน' && r[1] === tenant);
-  const payments = payRows.filter(r => r[0] && r[0] !== 'วันที่' && r[1] === tenant);
-  return bills.slice(-n).reverse().map(b => ({
+  const bills = billRows
+    .filter(r => r[0] && r[0] !== 'เดือน' && r[1] === tenant)
+    .sort((a, b) => a[0].localeCompare(b[0]));
+  const totalPaid = payRows
+    .filter(r => r[0] && r[0] !== 'วันที่' && r[1] === tenant)
+    .reduce((s, r) => s + (parseFloat(r[3]) || 0), 0);
+  const owed = allocateOldestFirst(bills.map(b => parseFloat(b[6]) || 0), totalPaid);
+  return bills.map((row, i) => ({ row, outstanding: owed[i] }));
+}
+
+async function getWaterHistory(tenant, n = 3) {
+  const bills = await _waterBillsWithOutstanding(tenant);
+  return bills.slice(-n).reverse().map(({ row: b, outstanding }) => ({
     month:   b[0],
     meterOld: parseInt(b[2]) || 0,
     meterNew: parseInt(b[3]) || 0,
@@ -447,7 +479,8 @@ async function getWaterHistory(tenant, n = 3) {
     amount:   parseFloat(b[6]) || 0,
     billDate: b[7],
     dueDate:  b[8],
-    paid:     payments.some(p => p[2] === b[0])
+    outstanding,
+    paid:     outstanding <= 0
   }));
 }
 
@@ -473,18 +506,8 @@ async function getLastWaterRate() {
 }
 
 async function getOldestUnpaidWaterMonth(tenant) {
-  const [billRows, payRows] = await Promise.all([
-    getValues('น้ำ_พ่วง!A:I'),
-    getValues('น้ำ_รับเงิน!A:E'),
-  ]);
-  const bills = billRows
-    .filter(r => r[0] && r[0] !== 'เดือน' && r[1] === tenant)
-    .sort((a, b) => a[0].localeCompare(b[0]));
-  const paidMonths = new Set(
-    payRows.filter(r => r[0] && r[0] !== 'วันที่' && r[1] === tenant).map(r => r[2])
-  );
-  const oldest = bills.find(b => !paidMonths.has(b[0]));
-  return oldest ? oldest[0] : new Date().toISOString().slice(0, 7);
+  const open = (await _waterBillsWithOutstanding(tenant)).find(b => b.outstanding > 0);
+  return open ? open.row[0] : new Date().toISOString().slice(0, 7);
 }
 
 async function getLastWaterSubUnits() {
@@ -512,7 +535,7 @@ module.exports = {
   // ห้องเช่า
   appendRent, appendWaterElec, getLastMeters, getRecentIncome, getAllIncome,
   getMonthlySummary, getLastWaterElecBill, getAllWaterElecBills, isWaterBillPaid,
-  getOldestUnpaidRentMonth, getRentArrears, getRentHistory,
+  getOldestUnpaidRentMonth, getRentArrears, getRentHistory, isRentCoveredThisMonth,
   // สวนยาง
   appendRubberSale, getWorkerBalance, appendDebtRecord, getRubberSummary, getRecentRubber,
   appendRubberExpense, getRubberExpenseSummary, getRecentRubberExpenses,

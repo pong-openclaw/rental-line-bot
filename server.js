@@ -3,7 +3,7 @@ const crypto  = require('crypto');
 const {
   appendRent, appendWaterElec, getLastMeters, getRecentIncome, getAllIncome,
   getMonthlySummary, getLastWaterElecBill, getAllWaterElecBills, isWaterBillPaid,
-  getOldestUnpaidRentMonth, getRentArrears, getRentHistory,
+  getOldestUnpaidRentMonth, getRentArrears, getRentHistory, isRentCoveredThisMonth,
   appendRubberSale, getWorkerBalance, appendDebtRecord, getRubberSummary, getRecentRubber,
   appendRubberExpense, getRubberExpenseSummary, getRecentRubberExpenses,
   BANK_MEMBERS, BANK_MONTHLY,
@@ -439,7 +439,7 @@ app.post('/webhook', async (req, res) => {
         const room = detectRoom(text);
         if (!room) { await reply(rt, '❌ ระบุห้องด้วยครับ เช่น "ประวัติเช่าห้อง3" หรือ "ประวัติเช่าคอนโด"', QR_RENTAL); continue; }
         const [history, arrears] = await Promise.all([
-          getRentHistory(room, 6),
+          getRentHistory(room, ROOMS[room].rent, 6),
           getRentArrears(room, ROOMS[room].rent),
         ]);
         if (history.length === 0) {
@@ -689,8 +689,9 @@ app.post('/webhook', async (req, res) => {
 
         // 🏠 ห้องเช่า
         const expected = Object.fromEntries(Object.entries(ROOMS).map(([r, info]) => [r, info.rent]));
-        const rentLines = Object.entries(expected).map(([r, a]) =>
-          (sum.byRoom[r] || 0) >= a ? `  ✅ ${r} ฿${a.toLocaleString('th-TH')}` : `  ❌ ${r} ยังไม่รับ`
+        const rentCovered = await Promise.all(Object.entries(expected).map(([r, a]) => isRentCoveredThisMonth(r, a)));
+        const rentLines = Object.entries(expected).map(([r, a], i) =>
+          (sum.byRoom[r] || 0) >= a || rentCovered[i] ? `  ✅ ${r} ฿${a.toLocaleString('th-TH')}` : `  ❌ ${r} ยังไม่รับ`
         ).join('\n');
         const rentArrearsResults = await Promise.all(
           Object.entries(expected).map(async ([room, amt]) => [room, await getRentArrears(room, amt)])
@@ -734,7 +735,7 @@ app.post('/webhook', async (req, res) => {
         const mainLine = wStatus.lastMain
           ? (wStatus.lastMain.paid
               ? (wStatus.lastMain.isCurrentMonth ? `  ✅ จ่ายหมี่แล้ว` : `  📋 ยังไม่มีบิลเดือนนี้`)
-              : `  ⏳ ยังไม่จ่ายหมี่ (฿${fmt(wStatus.lastMain.totalAmount)})`)
+              : `  ⏳ ยังไม่จ่ายหมี่ (฿${fmt(wStatus.lastMain.owed)})`)
           : `  📋 ยังไม่มีบิล`;
 
         const currentMonthTH = thaiMonth(new Date().toISOString().slice(0, 10));
@@ -1041,7 +1042,7 @@ app.post('/webhook', async (req, res) => {
           return b <= 0 ? `✅ ${t} — ไม่มียอดค้าง` : `❌ ${t} — ค้าง ฿${fmt(b)}`;
         });
         const mainInfo = wStatus.lastMain
-          ? (wStatus.lastMain.paid ? `✅ จ่ายหมี่แล้ว` : `⏳ ยังไม่จ่ายหมี่ (฿${fmt(wStatus.lastMain.totalAmount)})`)
+          ? (wStatus.lastMain.paid ? `✅ จ่ายหมี่แล้ว` : `⏳ ยังไม่จ่ายหมี่ (฿${fmt(wStatus.lastMain.owed)})`)
           : `📋 ยังไม่มีบิล`;
         await reply(rt,
           `💧 ค่าน้ำพ่วง\n\n` + lines.join('\n') + `\n\n${mainInfo}`,
@@ -1255,8 +1256,8 @@ app.post('/webhook', async (req, res) => {
           await reply(rt, `✅ บันทึกจ่ายหมี่แล้วครับ`, QR_WATER); continue;
         }
         SESSION.set(userId, { step: 'water_main_paid' });
-        const owing = wStatus.lastMain?.totalAmount || 0;
-        await reply(rt, `💧 จ่ายหมี่เท่าไหร่ครับ?${owing > 0 ? ` (บิลล่าสุด ฿${fmt(owing)})` : ''}`, QR_GUIDED);
+        const owing = wStatus.lastMain?.owed || 0;
+        await reply(rt, `💧 จ่ายหมี่เท่าไหร่ครับ?${owing > 0 ? ` (ค้าง ฿${fmt(owing)})` : ''}`, QR_GUIDED);
         continue;
       }
       if (sess?.step === 'water_main_paid') {
@@ -1275,7 +1276,7 @@ app.post('/webhook', async (req, res) => {
           return b <= 0 ? `✅ ${t} — ไม่มียอดค้าง` : `❌ ${t} — ค้าง ฿${fmt(b)}`;
         });
         const mainLine = wStatus.lastMain
-          ? (wStatus.lastMain.paid ? `✅ จ่ายหมี่แล้ว` : `❌ ยังไม่จ่ายหมี่ (฿${fmt(wStatus.lastMain.totalAmount)})`)
+          ? (wStatus.lastMain.paid ? `✅ จ่ายหมี่แล้ว` : `❌ ยังไม่จ่ายหมี่ (฿${fmt(wStatus.lastMain.owed)})`)
           : '';
         await reply(rt,
           `💧 ยอดค้างค่าน้ำพ่วง\n\n` + lines.join('\n') + (mainLine ? '\n' + mainLine : ''),
@@ -1289,7 +1290,7 @@ app.post('/webhook', async (req, res) => {
         const history = await getWaterHistory(tenant, 3);
         if (history.length === 0) { await reply(rt, `📜 ยังไม่มีประวัติค่าน้ำ${tenant}ครับ`, QR_WATER); continue; }
         const lines = history.map(h =>
-          `📅 ${h.month}\n  มิเตอร์: ${h.meterOld}→${h.meterNew} (${h.units} หน่วย)\n  ฿${fmt(h.amount)} ${h.paid ? '✅ จ่ายแล้ว' : '❌ ค้าง'}`
+          `📅 ${h.month}\n  มิเตอร์: ${h.meterOld}→${h.meterNew} (${h.units} หน่วย)\n  ฿${fmt(h.amount)} ${h.paid ? '✅ จ่ายแล้ว' : h.outstanding < h.amount ? `⚠️ ค้างอีก ฿${fmt(h.outstanding)}` : '❌ ค้าง'}`
         );
         await reply(rt, `📜 ประวัติค่าน้ำ${tenant}\n\n` + lines.join('\n\n'), QR_WATER);
         continue;
@@ -1306,7 +1307,7 @@ app.post('/webhook', async (req, res) => {
         const monthThai = TH_M[parseInt(mm)] + ' ' + (parseInt(my) + 543);
         const dueD      = new Date(h.dueDate);
         const dueThai   = h.dueDate ? `${dueD.getDate()} ${TH_M[dueD.getMonth()+1]} ${dueD.getFullYear()+543}` : '-';
-        const bill = `━━━━━━━━━━━━━━━━━━━━\n💧 ใบแจ้งค่าน้ำประปา\n━━━━━━━━━━━━━━━━━━━━\nเดือน: ${monthThai}\nผู้เช่า: ${tenant}\n\n📊 การใช้น้ำ\nมิเตอร์ครั้งก่อน : ${h.meterOld}\nมิเตอร์ครั้งนี้  : ${h.meterNew}\nหน่วยที่ใช้      : ${h.units} หน่วย\nราคาต่อหน่วย     : ฿${h.rate}\n\n💰 ยอดชำระ: ฿${fmt(h.amount)}\n${h.paid ? '✅ ชำระแล้ว' : `📅 ชำระภายใน: ${dueThai}`}\n📍 ชำระที่: หมี่ (ห้องด้านหน้า)\n━━━━━━━━━━━━━━━━━━━━`;
+        const bill = `━━━━━━━━━━━━━━━━━━━━\n💧 ใบแจ้งค่าน้ำประปา\n━━━━━━━━━━━━━━━━━━━━\nเดือน: ${monthThai}\nผู้เช่า: ${tenant}\n\n📊 การใช้น้ำ\nมิเตอร์ครั้งก่อน : ${h.meterOld}\nมิเตอร์ครั้งนี้  : ${h.meterNew}\nหน่วยที่ใช้      : ${h.units} หน่วย\nราคาต่อหน่วย     : ฿${h.rate}\n\n💰 ยอดชำระ: ฿${fmt(h.amount)}\n${!h.paid && h.outstanding < h.amount ? `คงค้าง: ฿${fmt(h.outstanding)}\n` : ''}${h.paid ? '✅ ชำระแล้ว' : `📅 ชำระภายใน: ${dueThai}`}\n📍 ชำระที่: หมี่ (ห้องด้านหน้า)\n━━━━━━━━━━━━━━━━━━━━`;
         await reply(rt, bill, QR_WATER);
         continue;
       }
@@ -1375,7 +1376,7 @@ app.post('/webhook', async (req, res) => {
         for (const [tenant, hist] of [['อารี', areeHist], ['ไข่ดำ', kaidamHist]]) {
           let owed = 0; const months = [];
           for (const h of hist) {
-            if (!h.paid && h.dueDate && h.dueDate < todayStr) { owed += h.amount; months.push(h.month); }
+            if (!h.paid && h.dueDate && h.dueDate < todayStr) { owed += h.outstanding; months.push(h.month); }
           }
           if (owed > 0) waterOverdue.push(`  ❌ ${tenant} — ฿${fmt(owed)} (${months.join(', ')})`);
         }
@@ -1647,6 +1648,13 @@ app.get('/debug-all', async (req, res) => {
       bankSentRows: sentRows.filter(r=>r[0]&&r[0]!=='วันที่').map(r=>({date:r[0],month:r[1],amount:r[2]})),
       bankSummary,
       bankStatus: await getBankStatus(),
+      waterCheck: {
+        อารี: await getWaterHistory('อารี', 3),
+        ไข่ดำ: await getWaterHistory('ไข่ดำ', 3),
+        lastMain: (await getWaterStatus()).lastMain,
+      },
+      rentCheck: Object.fromEntries(await Promise.all(Object.entries(ROOMS).map(async ([r, info]) =>
+        [r, { arrears: await getRentArrears(r, info.rent), history: await getRentHistory(r, info.rent, 4) }]))),
       rentRows: rentRows.filter(r=>r[0]&&r[0]!=='วันที่').slice(-10).map(r=>({date:r[0],room:r[1],type:r[2],amount:r[3]})),
       waterBills: wBillRows.filter(r=>r[0]&&r[0]!=='เดือน').map(r=>({month:r[0],tenant:r[1],old:r[2],new:r[3],units:r[4],rate:r[5],amount:r[6],due:r[8]})),
       waterPayments: wPayRows.filter(r=>r[0]&&r[0]!=='วันที่').map(r=>({date:r[0],tenant:r[1],month:r[2],amount:r[3]})),
@@ -1865,7 +1873,8 @@ cron.schedule('0 2 * * *', async () => {
     if (dueToday.length === 0) return; // วันนี้ไม่มีห้องไหนครบกำหนด
     const summary = await getMonthlySummary();
     const expected = Object.fromEntries(dueToday.map(([r, info]) => [r, info.rent]));
-    const unpaid = Object.entries(expected).filter(([r, a]) => (summary.byRoom[r] || 0) < a);
+    const covered = await Promise.all(Object.entries(expected).map(([r, a]) => isRentCoveredThisMonth(r, a)));
+    const unpaid = Object.entries(expected).filter(([r, a], i) => (summary.byRoom[r] || 0) < a && !covered[i]);
     if (unpaid.length === 0) return; // ไม่มีค้าง ไม่ต้องแจ้ง
     const THAI_MONTHS = ['','มกราคม','กุมภาพันธ์','มีนาคม','เมษายน','พฤษภาคม','มิถุนายน','กรกฎาคม','สิงหาคม','กันยายน','ตุลาคม','พฤศจิกายน','ธันวาคม'];
     const monthName = THAI_MONTHS[new Date().getMonth() + 1];
@@ -1899,7 +1908,7 @@ cron.schedule('0 2 14 * *', async () => {
       const b = wStatus.tenants[t]?.balance || 0;
       return b <= 0 ? `✅ ${t} — ชำระครบแล้ว` : `❌ ${t} — ค้าง ฿${fmt(b)}`;
     });
-    if (hasUnpaidMain) lines.push(`⏳ ยังไม่จ่ายหมี่ ฿${fmt(wStatus.lastMain.totalAmount)}`);
+    if (hasUnpaidMain) lines.push(`⏳ ยังไม่จ่ายหมี่ ฿${fmt(wStatus.lastMain.owed)}`);
     const payQR = { items: [
       ...unpaidTenants.map(t => ({ type:'action', action:{ type:'message', label:`✅ ${t}`, text:`รับเงินน้ำ${t}` } })),
       ...(hasUnpaidMain ? [{ type:'action', action:{ type:'message', label:'✅ จ่ายหมี่แล้ว', text:'จ่ายหมี่แล้ว' } }] : []),
