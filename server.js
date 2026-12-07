@@ -279,6 +279,16 @@ function sectionQR(userId) {
 
 let _lastHook = null;
 
+// ── จำกัดผู้ใช้: ตั้ง ALLOWED_USER_IDS (คั่นด้วย ,) ใน Render ถ้ายังไม่ตั้ง ใช้ได้ทุกคนเหมือนเดิม ──
+const QR_MY_ID = { items: [{ type:'action', action:{ type:'message', label:'🪪 ไอดีของฉัน', text:'ไอดีของฉัน' } }] };
+function allowedUserIds() {
+  return (process.env.ALLOWED_USER_IDS || '').split(/[\s,]+/).filter(Boolean);
+}
+function isAllowedUser(userId) {
+  const list = allowedUserIds();
+  return !list.length || list.includes(userId) || userId === process.env.LINE_OWNER_ID;
+}
+
 app.post('/webhook', async (req, res) => {
   res.sendStatus(200);
   const sig = req.headers['x-line-signature'];
@@ -299,7 +309,15 @@ app.post('/webhook', async (req, res) => {
     const text   = ev.message.text.trim();
     const rt     = ev.replyToken;
     const userId = ev.source?.userId || 'unknown';
-    // เก็บ userId เจ้าของ
+    if (/^ไอดีของฉัน$/.test(text)) {
+      await replyMulti(rt, ['🪪 รหัสผู้ใช้ของคุณอยู่ในข้อความถัดไป', userId], QR_MY_ID).catch(e => console.error('reply id error:', e.message));
+      continue;
+    }
+    if (!isAllowedUser(userId)) {
+      await reply(rt, '🔒 บอทนี้ใช้ได้เฉพาะผู้ที่ได้รับอนุญาต', QR_MY_ID).catch(e => console.error('reply deny error:', e.message));
+      continue;
+    }
+    // เก็บ userId เจ้าของ (เฉพาะผู้ได้รับอนุญาต)
     if (!OWNER_ID) OWNER_ID = userId;
     // คำสั่งหลัก — ล้าง session ทิ้งก่อนเสมอ
     const MAIN_CMDS = /^(ห้องเช่า|สวนยาง|ภาพรวม|ค่าเช่า|เช่า|รับเงิน|ค่าน้ำไฟ|ประวัติรายรับ|สรุป|รายรับ|มิเตอร์|ยอดค้าง|ยอดค้างไท|ประวัติยาง|สรุปยาง|ขายยาง|เบิกเงิน|คืนเงิน|บันทึกมิเตอร์|รับเงินแล้ว|หนี้บ้าน|รับเงินหนี้บ้าน|ยอดค้างบ้าน|ส่งธนาคารแล้ว|ประวัติหนี้บ้าน|น้ำพ่วง|ออกบิลประปา|บันทึกน้ำพ่วง|ยอดค้างน้ำ|จ่ายหมี่แล้ว|ประวัติน้ำอารี|ประวัติน้ำไข่ดำ|ยอดค้างทั้งหมด|สรุปทั้งหมด|help|ช่วย|วิธีใช้|menu|เมนู)$/i;
@@ -1834,6 +1852,8 @@ app.get('/sa-email', (req, res) => {
   } catch(e) { res.status(500).send('❌ ' + e.message); }
 });
 app.get('/env-check', (req, res) => res.json({
+  allowed_users: allowedUserIds().length,
+  owner_set: !!process.env.LINE_OWNER_ID,
   commit: (process.env.RENDER_GIT_COMMIT || '').slice(0, 7),
   SECRET_set: !!SECRET,
   SECRET_len: SECRET ? SECRET.length : 0,
